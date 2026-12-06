@@ -2,28 +2,23 @@
 import pandas as pd
 
 
+# ==========================================
+# OPENBIM 5D PERU
+# COST ENGINE v0.2
+# ==========================================
+
 def calculate_budget(quantities, mapping):
-    """
-    Motor preliminar de presupuestos BIM 5D.
 
-    quantities:
-        DataFrame con cantidades IFC.
-
-    mapping:
-        DataFrame con correspondencias presupuestales.
-
-    La asociación se realiza por clase IFC,
-    nombre de cantidad y unidad.
-    """
-
-    required_quantities = [
+    required_q = [
         "GlobalId",
         "Clase IFC",
+        "Conjunto",
         "Cantidad",
-        "Valor"
+        "Valor",
+        "Unidad"
     ]
 
-    required_mapping = [
+    required_m = [
         "Clase IFC",
         "Cantidad",
         "Unidad",
@@ -32,62 +27,77 @@ def calculate_budget(quantities, mapping):
         "Precio unitario"
     ]
 
-    for column in required_quantities:
-        if column not in quantities.columns:
-            raise ValueError(
-                f"Falta columna IFC: {column}"
-            )
+    if quantities is None or quantities.empty:
+        raise ValueError("No existen cantidades IFC.")
 
-    for column in required_mapping:
-        if column not in mapping.columns:
-            raise ValueError(
-                f"Falta columna presupuestal: {column}"
-            )
+    for col in required_q:
+        if col not in quantities.columns:
+            raise ValueError(f"Falta columna IFC: {col}")
+
+    for col in required_m:
+        if col not in mapping.columns:
+            raise ValueError(f"Falta columna de presupuesto: {col}")
 
     q = quantities.copy()
     m = mapping.copy()
 
     q["Valor"] = pd.to_numeric(
-        q["Valor"], errors="raise"
+        q["Valor"], errors="coerce"
     )
 
     m["Precio unitario"] = pd.to_numeric(
-        m["Precio unitario"], errors="raise"
+        m["Precio unitario"], errors="coerce"
     )
+
+    if q["Valor"].isna().any():
+        raise ValueError("Hay cantidades no numéricas.")
+
+    if m["Precio unitario"].isna().any():
+        raise ValueError("Hay precios no numéricos.")
 
     if (q["Valor"] < 0).any():
-        raise ValueError(
-            "Existen cantidades negativas que requieren revisión."
-        )
+        raise ValueError("Existen cantidades negativas.")
 
     if (m["Precio unitario"] < 0).any():
+        raise ValueError("Existen precios negativos.")
+
+    if m.duplicated(
+        subset=["Clase IFC", "Cantidad", "Unidad"]
+    ).any():
         raise ValueError(
-            "Existen precios unitarios negativos."
+            "Hay reglas presupuestales duplicadas "
+            "para una misma clase, cantidad y unidad."
         )
 
-    # Asociación de cantidades con partidas
+    # Asociación dimensional estricta
     result = q.merge(
         m,
-        on=["Clase IFC", "Cantidad"],
-        how="inner",
-        validate="many_to_many"
+        on=["Clase IFC", "Cantidad", "Unidad"],
+        how="left",
+        validate="many_to_one",
+        indicator=True
     )
 
-    # Verificación de unidades
-    if "Unidad" not in result.columns:
-        raise ValueError("No se especificó unidad.")
-
-    # Cálculo económico
-    result["Metrado"] = result["Valor"]
-
-    result["Parcial"] = (
-        result["Metrado"] *
-        result["Precio unitario"]
+    result["Estado de asignación"] = (
+        result["_merge"].map({
+            "both": "Asignado",
+            "left_only": "Sin partida"
+        })
     )
 
-    # Consolidación por partida
+    assigned = result[
+        result["_merge"] == "both"
+    ].copy()
+
+    assigned["Metrado"] = assigned["Valor"]
+
+    assigned["Parcial"] = (
+        assigned["Metrado"] *
+        assigned["Precio unitario"]
+    )
+
     summary = (
-        result.groupby(
+        assigned.groupby(
             [
                 "Código partida",
                 "Descripción partida",
@@ -98,15 +108,19 @@ def calculate_budget(quantities, mapping):
         )
         .agg(
             Metrado=("Metrado", "sum"),
-            Parcial=("Parcial", "sum")
+            Parcial=("Parcial", "sum"),
+            Elementos=("GlobalId", "nunique")
         )
         .reset_index()
     )
 
-    total = float(result["Parcial"].sum())
-
     return {
-        "detail": result,
+        "detail": assigned,
+        "unassigned": result[
+            result["_merge"] == "left_only"
+        ].copy(),
         "summary": summary,
-        "direct_cost": total
+        "direct_cost": float(
+            assigned["Parcial"].sum()
+        )
     }
