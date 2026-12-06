@@ -4,24 +4,11 @@ import pandas as pd
 
 # ==========================================
 # OPENBIM 5D PERU
-# QUANTITY ENGINE
+# QUANTITY ENGINE v0.2
 # ==========================================
 
-UNIT_MAP = {
-    "length": "m",
-    "area": "m2",
-    "volume": "m3",
-    "count": "und",
-    "weight": "kg"
-}
-
-
 def classify_quantity(quantity_name):
-    """
-    Clasifica cantidades IFC por su denominación.
-    La clasificación es preliminar y debe validarse
-    contra el tipo de entidad IFC y su unidad.
-    """
+    """Clasificación preliminar según nombre IFC."""
 
     name = str(quantity_name).lower()
 
@@ -43,14 +30,23 @@ def classify_quantity(quantity_name):
     return "sin_clasificar"
 
 
-def validate_quantities(quantities):
-    """
-    Valida registros de cantidades IFC.
-    No modifica los valores originales.
-    """
+def remove_duplicate_records(data):
+    """Elimina registros idénticos por elemento y Qto."""
 
-    if quantities is None or quantities.empty:
-        return pd.DataFrame(), pd.DataFrame()
+    if data.empty:
+        return data.copy()
+
+    return data.drop_duplicates(
+        subset=[
+            "GlobalId",
+            "Conjunto",
+            "Cantidad"
+        ],
+        keep="first"
+    ).copy()
+
+
+def validate_quantities(quantities):
 
     required = [
         "GlobalId",
@@ -60,6 +56,9 @@ def validate_quantities(quantities):
         "Valor"
     ]
 
+    if quantities is None or quantities.empty:
+        return pd.DataFrame(), pd.DataFrame()
+
     missing = [
         col for col in required
         if col not in quantities.columns
@@ -67,12 +66,17 @@ def validate_quantities(quantities):
 
     if missing:
         raise ValueError(
-            f"Faltan columnas requeridas: {missing}"
+            f"Columnas faltantes: {missing}"
         )
 
     data = quantities.copy()
 
-    data["Unidad inferida"] = data["Cantidad"].apply(
+    data["Valor"] = pd.to_numeric(
+        data["Valor"],
+        errors="coerce"
+    )
+
+    data["Unidad"] = data["Cantidad"].apply(
         classify_quantity
     )
 
@@ -81,7 +85,7 @@ def validate_quantities(quantities):
     data.loc[
         data["Valor"].isna(),
         "Estado"
-    ] = "Valor nulo"
+    ] = "Valor no numérico"
 
     data.loc[
         data["Valor"] < 0,
@@ -89,9 +93,9 @@ def validate_quantities(quantities):
     ] = "Valor negativo"
 
     data.loc[
-        data["Unidad inferida"] == "sin_clasificar",
+        data["Unidad"] == "sin_clasificar",
         "Estado"
-    ] = "Unidad pendiente de identificar"
+    ] = "Unidad por verificar"
 
     valid = data[
         data["Estado"] == "Válido"
@@ -104,43 +108,16 @@ def validate_quantities(quantities):
     return valid, observations
 
 
-def remove_duplicate_records(quantities):
-    """
-    Elimina registros exactamente duplicados
-    por elemento, conjunto y tipo de cantidad.
-    """
-
-    if quantities.empty:
-        return quantities.copy()
-
-    return quantities.drop_duplicates(
-        subset=[
-            "GlobalId",
-            "Conjunto",
-            "Cantidad"
-        ],
-        keep="first"
-    ).copy()
-
-
 def consolidate_quantities(quantities):
-    """
-    Consolida cantidades sin mezclar magnitudes
-    distintas ni cantidades brutas y netas.
-    """
 
     if quantities is None or quantities.empty:
         return pd.DataFrame()
 
-    data = quantities.copy()
-
-    data["Unidad"] = data["Cantidad"].apply(
-        classify_quantity
+    data = remove_duplicate_records(
+        quantities
     )
 
-    data = remove_duplicate_records(data)
-
-    summary = (
+    return (
         data.groupby(
             [
                 "Clase IFC",
@@ -157,13 +134,8 @@ def consolidate_quantities(quantities):
         .reset_index()
     )
 
-    return summary
-
 
 def process_quantities(quantities):
-    """
-    Función principal del motor de metrados.
-    """
 
     valid, observations = validate_quantities(
         quantities
