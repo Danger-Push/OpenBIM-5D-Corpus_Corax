@@ -2,14 +2,19 @@
 import streamlit as st
 import pandas as pd
 import ifcopenshell
-import ifcopenshell.util.element as element_util
 import tempfile
 import os
 import io
 
+from core.ifc_reader import extract_ifc_data
+from core.quantity_engine import process_quantities
+from core.cost_engine import calculate_budget
+
+
 # ==========================================
 # OPENBIM 5D PERU
-# Version 0.1.0
+# INTEGRATED ENGINEERING PLATFORM
+# VERSION 0.2.0
 # ==========================================
 
 st.set_page_config(
@@ -18,7 +23,9 @@ st.set_page_config(
     layout="wide"
 )
 
-# ESTILO VISUAL
+# ==========================================
+# ESTILO
+# ==========================================
 
 st.markdown("""
 <style>
@@ -41,127 +48,38 @@ st.markdown(
 
 st.markdown(
     '<div class="subtitle">'
-    'Engineering | BIM | Cost Management | Open Standards'
+    'BIM Engineering | Open Standards | Cost Management'
     '</div>',
     unsafe_allow_html=True
 )
 
 st.divider()
 
-# ==========================================
-# MOTOR DE LECTURA IFC
-# ==========================================
-
-def extract_ifc_data(file_path):
-
-    model = ifcopenshell.open(file_path)
-
-    elements = []
-    quantities = []
-    properties = []
-
-    for product in model.by_type("IfcElement"):
-
-        guid = getattr(product, "GlobalId", None)
-
-        if not guid:
-            continue
-
-        ifc_class = product.is_a()
-
-        name = getattr(product, "Name", None) or "Sin nombre"
-
-        container = element_util.get_container(product)
-
-        level = (
-            getattr(container, "Name", None)
-            if container else "Sin nivel"
-        )
-
-        type_object = element_util.get_type(product)
-
-        type_name = (
-            getattr(type_object, "Name", None)
-            if type_object else ""
-        )
-
-        elements.append({
-            "GlobalId": guid,
-            "Clase IFC": ifc_class,
-            "Nombre": name,
-            "Tipo": type_name or "",
-            "Nivel": level
-        })
-
-        # PROPIEDADES IFC
-
-        psets = element_util.get_psets(
-            product,
-            psets_only=True
-        )
-
-        for pset_name, values in psets.items():
-
-            for prop_name, value in values.items():
-
-                if prop_name == "id":
-                    continue
-
-                if isinstance(value, (str, int, float, bool)):
-                    properties.append({
-                        "GlobalId": guid,
-                        "Conjunto": pset_name,
-                        "Propiedad": prop_name,
-                        "Valor": value
-                    })
-
-        # CANTIDADES IFC
-
-        qtos = element_util.get_psets(
-            product,
-            qtos_only=True
-        )
-
-        for qto_name, values in qtos.items():
-
-            for quantity_name, value in values.items():
-
-                if quantity_name == "id":
-                    continue
-
-                if isinstance(value, bool):
-                    continue
-
-                if isinstance(value, (int, float)):
-
-                    quantities.append({
-                        "GlobalId": guid,
-                        "Clase IFC": ifc_class,
-                        "Nombre": name,
-                        "Conjunto": qto_name,
-                        "Cantidad": quantity_name,
-                        "Valor": float(value)
-                    })
-
-    return (
-        pd.DataFrame(elements),
-        pd.DataFrame(quantities),
-        pd.DataFrame(properties)
-    )
-
 
 # ==========================================
-# ESTADO DE LA APLICACION
+# ESTADO DE SESION
 # ==========================================
 
-for key in ["elements", "quantities", "properties"]:
+defaults = {
+    "elements": None,
+    "quantities": None,
+    "properties": None,
+    "quantity_summary": None,
+    "observations": None,
+    "budget": None,
+    "unassigned": None,
+    "cost_summary": None,
+    "cost_mapping": None,
+    "model_name": None
+}
 
+for key, value in defaults.items():
     if key not in st.session_state:
-        st.session_state[key] = None
+        st.session_state[key] = value
 
 
 # ==========================================
-# MENU PRINCIPAL
+# NAVEGACION
 # ==========================================
 
 menu = st.sidebar.radio(
@@ -178,7 +96,7 @@ menu = st.sidebar.radio(
 
 st.sidebar.divider()
 st.sidebar.caption("OPENBIM 5D PERÚ")
-st.sidebar.caption("Versión 0.1.0")
+st.sidebar.caption("Versión 0.2.0")
 
 
 # ==========================================
@@ -187,31 +105,37 @@ st.sidebar.caption("Versión 0.1.0")
 
 if menu == "Dashboard":
 
-    st.header("Panel de control")
+    st.header("Panel de ingeniería BIM 5D")
 
     elements = st.session_state["elements"]
     quantities = st.session_state["quantities"]
+    budget = st.session_state["budget"]
 
     n_elements = len(elements) if elements is not None else 0
     n_quantities = len(quantities) if quantities is not None else 0
+
+    total_cost = (
+        budget["Parcial"].sum()
+        if budget is not None and not budget.empty
+        else 0
+    )
 
     c1, c2, c3 = st.columns(3)
 
     c1.metric("Elementos BIM", n_elements)
     c2.metric("Registros Qto", n_quantities)
+    c3.metric("Costo directo", f"S/ {total_cost:,.2f}")
 
-    c3.metric(
-        "Clases IFC",
-        elements["Clase IFC"].nunique()
-        if n_elements else 0
-    )
+    if st.session_state["model_name"]:
+        st.success(
+            f"Modelo activo: {st.session_state['model_name']}"
+        )
+    else:
+        st.info("Todavía no se ha cargado un modelo IFC.")
 
-    if elements is None:
-        st.info("Cargue un modelo IFC para comenzar.")
+    if elements is not None and not elements.empty:
 
-    elif not elements.empty:
-
-        st.subheader("Distribución de elementos")
+        st.subheader("Distribución de elementos IFC")
 
         st.bar_chart(
             elements["Clase IFC"].value_counts()
@@ -219,23 +143,26 @@ if menu == "Dashboard":
 
 
 # ==========================================
-# GESTION DE MODELOS IFC
+# GESTION IFC
 # ==========================================
 
 elif menu == "Gestión de modelos IFC":
 
     st.header("Gestión de modelos BIM")
 
-    uploaded_file = st.file_uploader(
-        "Seleccionar archivo IFC",
+    uploaded = st.file_uploader(
+        "Cargar modelo IFC",
         type=["ifc"]
     )
 
-    if uploaded_file:
+    if uploaded:
 
-        st.write("Archivo:", uploaded_file.name)
+        st.write("Archivo:", uploaded.name)
 
-        if st.button("Procesar modelo IFC", type="primary"):
+        if st.button(
+            "Procesar modelo",
+            type="primary"
+        ):
 
             temp_path = None
 
@@ -244,24 +171,47 @@ elif menu == "Gestión de modelos IFC":
                 with tempfile.NamedTemporaryFile(
                     suffix=".ifc",
                     delete=False
-                ) as temp_file:
+                ) as temp:
 
-                    temp_file.write(uploaded_file.getvalue())
-                    temp_path = temp_file.name
+                    temp.write(uploaded.getvalue())
+                    temp_path = temp.name
 
-                with st.spinner("Leyendo modelo IFC..."):
+                with st.spinner("Procesando modelo IFC..."):
 
-                    elements, quantities, properties = (
-                        extract_ifc_data(temp_path)
+                    data = extract_ifc_data(temp_path)
+
+                    elements = data["elements"]
+                    raw_quantities = data["quantities"]
+                    properties = data["properties"]
+
+                    processed = process_quantities(
+                        raw_quantities
                     )
 
                     st.session_state["elements"] = elements
-                    st.session_state["quantities"] = quantities
+
+                    st.session_state["quantities"] = (
+                        processed["quantities"]
+                    )
+
+                    st.session_state["quantity_summary"] = (
+                        processed["summary"]
+                    )
+
+                    st.session_state["observations"] = (
+                        processed["observations"]
+                    )
+
                     st.session_state["properties"] = properties
 
-                    st.session_state["model_name"] = uploaded_file.name
+                    st.session_state["model_name"] = uploaded.name
 
-                st.success("Modelo IFC procesado correctamente.")
+                    st.session_state["budget"] = None
+                    st.session_state["unassigned"] = None
+                    st.session_state["cost_summary"] = None
+                    st.session_state["cost_mapping"] = None
+
+                st.success("Modelo procesado correctamente.")
 
             except Exception as error:
 
@@ -276,7 +226,7 @@ elif menu == "Gestión de modelos IFC":
 
     if elements is not None:
 
-        st.subheader("Inventario del modelo")
+        st.subheader("Inventario IFC")
 
         st.dataframe(
             elements,
@@ -285,35 +235,60 @@ elif menu == "Gestión de modelos IFC":
 
 
 # ==========================================
-# EXTRACCION DE METRADOS
+# METRADOS
 # ==========================================
 
 elif menu == "Extracción de metrados":
 
-    st.header("Motor de cantidades BIM")
+    st.header("Motor de extracción de cantidades")
 
     quantities = st.session_state["quantities"]
+    summary = st.session_state["quantity_summary"]
+    observations = st.session_state["observations"]
 
-    if quantities is None or quantities.empty:
+    if quantities is None:
 
-        st.warning(
-            "No se encontraron cantidades Qto. "
-            "Procese primero un modelo IFC."
-        )
+        st.warning("Primero cargue un modelo IFC.")
 
     else:
+
+        st.subheader("Cantidades validadas")
 
         st.dataframe(
             quantities,
             use_container_width=True
         )
 
+        st.subheader("Consolidado de cantidades")
+
+        st.dataframe(
+            summary,
+            use_container_width=True
+        )
+
+        st.subheader("Observaciones")
+
+        if observations is not None and not observations.empty:
+
+            st.warning(
+                f"Se identificaron {len(observations)} "
+                "registros que requieren revisión."
+            )
+
+            st.dataframe(
+                observations,
+                use_container_width=True
+            )
+
+        else:
+            st.success("No hay observaciones en los controles básicos.")
+
         st.download_button(
-            "Exportar cantidades CSV",
+            "Exportar metrados CSV",
             quantities.to_csv(
                 index=False
             ).encode("utf-8-sig"),
-            file_name="metrados_ifc.csv",
+            file_name="openbim_metrados.csv",
             mime="text/csv"
         )
 
@@ -324,19 +299,143 @@ elif menu == "Extracción de metrados":
 
 elif menu == "Presupuestos 5D":
 
-    st.header("Gestión de costos 5D")
+    st.header("Motor de presupuestos 5D")
 
-    st.info(
-        "Módulo preparado para vincular elementos IFC "
-        "con partidas, unidades, metrados y precios unitarios."
-    )
+    quantities = st.session_state["quantities"]
 
-    if st.session_state["quantities"] is not None:
+    if quantities is None or quantities.empty:
 
-        st.write(
-            "Cantidades disponibles:",
-            len(st.session_state["quantities"])
+        st.warning(
+            "Primero procese un modelo IFC con cantidades Qto."
         )
+
+    else:
+
+        st.subheader("Correspondencia BIM - Presupuesto")
+
+        # Crear plantilla de correspondencia
+        if st.session_state["cost_mapping"] is None:
+
+            keys = quantities[
+                ["Clase IFC", "Cantidad", "Unidad"]
+            ].drop_duplicates()
+
+            mapping = keys.copy()
+
+            mapping["Código partida"] = ""
+            mapping["Descripción partida"] = ""
+            mapping["Precio unitario"] = 0.0
+
+            st.session_state["cost_mapping"] = mapping
+
+        mapping = st.data_editor(
+            st.session_state["cost_mapping"],
+            num_rows="dynamic",
+            use_container_width=True,
+            key="cost_editor"
+        )
+
+        if st.button(
+            "Calcular presupuesto",
+            type="primary"
+        ):
+
+            try:
+
+                result = calculate_budget(
+                    quantities,
+                    mapping
+                )
+
+                st.session_state["budget"] = result["detail"]
+
+                st.session_state["unassigned"] = result["unassigned"]
+
+                st.session_state["cost_summary"] = result["summary"]
+
+                st.success("Presupuesto calculado.")
+
+            except Exception as error:
+
+                st.error(f"Error de cálculo: {error}")
+
+        budget = st.session_state["budget"]
+
+        if budget is not None:
+
+            st.subheader("Detalle presupuestal")
+
+            st.dataframe(
+                budget,
+                use_container_width=True
+            )
+
+            st.subheader("Resumen por partidas")
+
+            st.dataframe(
+                st.session_state["cost_summary"],
+                use_container_width=True
+            )
+
+            total = budget["Parcial"].sum()
+
+            st.metric(
+                "Costo directo calculado",
+                f"S/ {total:,.2f}"
+            )
+
+            unassigned = st.session_state["unassigned"]
+
+            if unassigned is not None and not unassigned.empty:
+
+                st.warning(
+                    f"Elementos sin partida: {len(unassigned)}"
+                )
+
+                st.dataframe(
+                    unassigned,
+                    use_container_width=True
+                )
+
+            # Exportación Excel
+            output = io.BytesIO()
+
+            with pd.ExcelWriter(
+                output,
+                engine="openpyxl"
+            ) as writer:
+
+                budget.to_excel(
+                    writer,
+                    sheet_name="Detalle",
+                    index=False
+                )
+
+                st.session_state["cost_summary"].to_excel(
+                    writer,
+                    sheet_name="Resumen",
+                    index=False
+                )
+
+                mapping.to_excel(
+                    writer,
+                    sheet_name="Correspondencia",
+                    index=False
+                )
+
+                if unassigned is not None:
+                    unassigned.to_excel(
+                        writer,
+                        sheet_name="Sin asignar",
+                        index=False
+                    )
+
+            st.download_button(
+                "Exportar presupuesto Excel",
+                output.getvalue(),
+                file_name="presupuesto_openbim_5d.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            )
 
 
 # ==========================================
@@ -348,10 +447,11 @@ elif menu == "Auditoría BIM":
     st.header("Auditoría de información BIM")
 
     elements = st.session_state["elements"]
+    properties = st.session_state["properties"]
 
     if elements is None:
 
-        st.warning("No existe un modelo IFC cargado.")
+        st.warning("No existe un modelo cargado.")
 
     else:
 
@@ -361,13 +461,26 @@ elif menu == "Auditoría BIM":
         )
 
         st.metric(
-            "Identificadores GlobalId únicos",
+            "GlobalId únicos",
             elements["GlobalId"].nunique()
         )
 
+        st.metric(
+            "Registros de propiedades",
+            len(properties)
+        )
+
         st.info(
-            "Auditoría preliminar. Los controles ISO 19650 "
-            "se implementarán mediante reglas verificables."
+            "Controles preliminares. "
+            "La verificación normativa ISO 19650 "
+            "se desarrollará mediante reglas específicas."
+        )
+
+        st.subheader("Propiedades del modelo")
+
+        st.dataframe(
+            properties,
+            use_container_width=True
         )
 
 
@@ -388,12 +501,13 @@ elif menu == "Interoperabilidad":
     - S10
     - Presto 5D
     - Excel / CSV
+    - BCF
     - Model Context Protocol (MCP)
     """)
 
     st.info(
-        "Los conectores específicos se desarrollarán "
-        "y validarán en las siguientes versiones."
+        "Los conectores específicos se implementarán "
+        "en las siguientes versiones."
     )
 
 st.sidebar.success("Sistema inicializado")
