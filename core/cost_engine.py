@@ -38,8 +38,14 @@ def calculate_budget(quantities, mapping):
         if col not in mapping.columns:
             raise ValueError(f"Falta columna de presupuesto: {col}")
 
-    q = quantities.copy()
-    m = mapping.copy()
+   
+q = quantities.copy()
+m = mapping.copy()
+
+m = m[
+    m["Código partida"].fillna("").astype(str).str.strip().ne("") &
+    m["Descripción partida"].fillna("").astype(str).str.strip().ne("")
+].copy()
 
     q["Valor"] = pd.to_numeric(
         q["Valor"], errors="coerce"
